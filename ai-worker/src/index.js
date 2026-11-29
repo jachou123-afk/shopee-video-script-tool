@@ -1,5 +1,6 @@
 import { readOrderSnapshot, OrderStreamError } from "./order-stream.js";
 import { publishSnapshot, loadSnapshot, resolveSnapshotKey } from "./snapshot-blocks.js";
+import { buildStableOrderTables, readStableAlias, readStableOrder, readStableOrders, readStableSkuTransactions, visitStableOrders } from "./order-stable.js";
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 
@@ -49,6 +50,19 @@ function snapshotSavings(result) {
 }
 function logSnapshotSavings(kind, result) {
   console.log("SYNC_SNAPSHOT_SAVINGS", JSON.stringify({ kind, changed: result.changed, ...snapshotSavings(result) }));
+}
+
+function isDoRowWriteLimit(error) {
+  return typeof error?.message === "string"
+    && error.message.includes("Exceeded allowed rows written in Durable Objects free tier.");
+}
+function doRowWriteLimitResponse() {
+  return Response.json({ ok: false, error: "CF_DO_ROW_WRITE_LIMIT" }, { status: 429 });
+}
+function stableOrderWriterEnabled(env) {
+  if (env?.ERP_ORDER_STABLE_STORAGE === "true" || env?.ERP_ORDER_STABLE_STORAGE === true) return true;
+  if (env?.ERP_ORDER_STABLE_STORAGE === "false" || env?.ERP_ORDER_STABLE_STORAGE === false) return false;
+  return typeof __ERP_ORDER_STABLE_DEFAULT__ === "boolean" && __ERP_ORDER_STABLE_DEFAULT__;
 }
 
 // src/index.js
@@ -3499,6 +3513,7 @@ var LineActivation = class {
       return Response.json({ ok: true, itemCount, locationCount, locatedItemCount, updatedAt: result.metadata.updatedAt, unchanged: !result.changed, syncStats: snapshotSavings(result) });
     } catch (error) {
       console.warn("LOCATION_SNAPSHOT_STORE_FAILED", error?.message);
+      if (isDoRowWriteLimit(error)) return doRowWriteLimitResponse();
       return Response.json({ ok: false, error: "LOCATION_SNAPSHOT_STORE_FAILED" }, { status: 503 });
     }
   }
@@ -3516,6 +3531,7 @@ var LineActivation = class {
   }
   async publishErpOrders(request) {
     const byTransaction = new Map();
+    const stableStorage = stableOrderWriterEnabled(this.env);
     let body;
     try {
       body = await readOrderSnapshot(request, (rawOrder, index) => {
@@ -3530,6 +3546,18 @@ var LineActivation = class {
       throw error;
     }
     if (!body.orderCount) return Response.json({ ok: false, error: "EMPTY_ORDER_DATA" }, { status: 400 });
+    if (stableStorage) {
+      const stableOrders = [...byTransaction.values()];
+      byTransaction.clear();
+      return this.publishStableErpOrders(body, stableOrders);
+    }
+    // A reader-only rollback must never rewrite the entire v3 snapshot back
+    // into positional chunks, or refresh its timestamp without publishing.
+    const storedFormat = (await this.storage.get("erp-order-active"))?.orderStorageFormat;
+    if (storedFormat) {
+      return Response.json({ ok: false, error: storedFormat === 3
+        ? "STABLE_ORDER_WRITER_DISABLED" : "UNSUPPORTED_ORDER_STORAGE_FORMAT" }, { status: 503 });
+    }
     const orders = [...byTransaction.values()].sort(
       (a, b) => erpOrderTransactionCollator.compare(a.transactionNo, b.transactionNo)
     );
@@ -3627,6 +3655,48 @@ var LineActivation = class {
       logSnapshotSavings("orders", result);
       return Response.json({ ok: true, receivedOrderCount: body.orderCount, incompleteOrderCount: orders.filter(order => order.itemsTruncated || order.printableOrdersTruncated || order.printableOrders?.some(printable => printable.itemsTruncated)).length, orderCount: metadata.orderCount, aliasCount: metadata.aliasCount, skuStatusEntryCount: metadata.skuStatusEntryCount, updatedAt: result.metadata.updatedAt, unchanged: !result.changed, syncStats: snapshotSavings(result) });
     } catch (error) {
+      console.warn("ORDER_SNAPSHOT_STORE_FAILED", error?.message);
+      if (isDoRowWriteLimit(error)) return doRowWriteLimitResponse();
+      return Response.json({ ok: false, error: "ORDER_SNAPSHOT_STORE_FAILED" }, { status: 503 });
+    }
+  }
+
+  async publishStableErpOrders(body, orders) {
+    // Use only the source observation time. Never relabel a replayed old
+    // snapshot with the current Worker time during migration or rollback.
+    const updatedAt = body.updatedAt;
+    const sourceAt = typeof updatedAt === "string" ? Date.parse(updatedAt) : NaN;
+    if (!Number.isFinite(sourceAt) || sourceAt > Date.now() + 5 * 60 * 1000) {
+      return Response.json({ ok: false, error: "INVALID_ORDER_SOURCE_TIME" }, { status: 400 });
+    }
+    if (body.retentionDays !== undefined && body.retentionDays !== 90) {
+      return Response.json({ ok: false, error: "INVALID_ORDER_RETENTION" }, { status: 400 });
+    }
+    try {
+      const previous = await loadSnapshot(this.storage, await this.storage.get("erp-order-active"));
+      if (previous?.orderStorageFormat && previous.orderStorageFormat !== 3) {
+        return Response.json({ ok: false, error: "UNSUPPORTED_ORDER_STORAGE_FORMAT" }, { status: 503 });
+      }
+      if (sourceAt < Date.parse(previous?.updatedAt || "")) {
+        return Response.json({ ok: false, error: "STALE_ORDER_SNAPSHOT" }, { status: 409 });
+      }
+      const { blocks, metadata } = buildStableOrderTables(orders, previous, {
+        limitBytes: erpOrderChunkTargetBytes, skuStatuses: erpOrderSkuStatuses,
+        skuKeys: erpOrderSkuKeys, skuIndexKey: erpOrderSkuStatusIndexKey,
+      });
+      metadata.retentionDays = 90;
+      metadata.updatedAt = updatedAt;
+      const result = await publishSnapshot(this.storage, { activeKey: "erp-order-active", metadata, blocks, legacyKeys: orderSnapshotKeys });
+      logSnapshotSavings("orders", result);
+      return Response.json({ ok: true, orderStorageFormat: 3,
+        receivedOrderCount: body.orderCount, orderCount: orders.length,
+        incompleteOrderCount: orders.filter(order => order.itemsTruncated || order.printableOrdersTruncated || order.printableOrders?.some(printable => printable.itemsTruncated)).length,
+        aliasCount: metadata.aliasCount, skuStatusEntryCount: metadata.skuStatusEntryCount,
+        updatedAt: result.metadata.updatedAt, unchanged: !result.changed, syncStats: snapshotSavings(result),
+      });
+    } catch (error) {
+      if (error instanceof OrderStreamError) return Response.json(error.data, { status: error.status });
+      if (isDoRowWriteLimit(error)) return doRowWriteLimitResponse();
       console.warn("ORDER_SNAPSHOT_STORE_FAILED", error?.message);
       return Response.json({ ok: false, error: "ORDER_SNAPSHOT_STORE_FAILED" }, { status: 503 });
     }
@@ -3737,6 +3807,22 @@ var LineActivation = class {
     if (!metadata?.version) {
       return Response.json({ ok: true, order: null, metadata: metadata || null });
     }
+    if (metadata.orderStorageFormat) {
+      if (metadata.orderStorageFormat !== 3) return Response.json({ ok: false, error: "UNSUPPORTED_ORDER_STORAGE_FORMAT" }, { status: 503 });
+      try {
+        for (const alias of erpOrderLookupCandidates(query)) {
+          const transactionNo = await readStableAlias(this.storage, metadata, alias);
+          if (!transactionNo) continue;
+          const rawOrder = await readStableOrder(this.storage, metadata, transactionNo);
+          const order = normalizeStoredErpOrder(rawOrder, transactionNo, alias);
+          if (!order) throw new Error("UNSAFE_STORED_ORDER");
+          return Response.json({ ok: true, order: await this.resolveErpOrderWarehouseSkus(order), metadata });
+        }
+        return Response.json({ ok: true, order: null, metadata });
+      } catch {
+        return Response.json({ ok: false, error: "UNSAFE_STORED_ORDER_INDEX" }, { status: 503 });
+      }
+    }
     const aliasBucketCount = Math.min(512, Math.max(1, Number(metadata.aliasBucketCount) || 128));
     for (const alias of erpOrderLookupCandidates(query)) {
       const bucket = await this.readErpOrderIndexBucket(metadata, "alias", warehouseLocationBucket(alias, aliasBucketCount));
@@ -3776,6 +3862,10 @@ var LineActivation = class {
     const storedOrders = [];
     const seenTransactions = /* @__PURE__ */ new Set();
     const skuStatusBucketCount = Math.min(512, Math.max(0, Number(metadata.skuStatusBucketCount) || 0));
+    if (metadata.orderStorageFormat) {
+      if (metadata.orderStorageFormat !== 3) return Response.json({ ok: false, error: "UNSUPPORTED_ORDER_STORAGE_FORMAT" }, { status: 503 });
+      return this.queryStableErpOrdersBySkuStatus(metadata, lookup);
+    }
     if (skuStatusBucketCount) {
       const indexKey = erpOrderSkuStatusIndexKey(lookup.status, lookup.sku);
       const bucket = await this.readErpOrderIndexBucket(metadata, "sku-status", warehouseLocationBucket(indexKey, skuStatusBucketCount));
@@ -3841,6 +3931,46 @@ var LineActivation = class {
       orders: rows.slice(start, start + erpOrderSkuStatusPageSize),
       metadata
     });
+  }
+
+  async queryStableErpOrdersBySkuStatus(metadata, lookup) {
+    try {
+      const transactions = await readStableSkuTransactions(this.storage, metadata, erpOrderSkuStatusIndexKey(lookup.status, lookup.sku));
+      const summaries = [];
+      // Read at most eight bounded data buckets at once, retaining only small
+      // row summaries. A popular SKU must not hold the full 90-day order body
+      // plus a second normalized copy in memory just to return one page.
+      await visitStableOrders(this.storage, metadata, transactions, (transactionNo, rawOrder) => {
+        const order = normalizeStoredErpOrder(rawOrder, transactionNo, transactionNo);
+        if (!order) throw new Error("UNSAFE_STORED_ORDER");
+        if (order.status !== lookup.status) return;
+        for (const { matchedItems, ...summary } of erpOrderSkuStatusRows(order, lookup.sku)) summaries.push(summary);
+      });
+      summaries.sort((left, right) => {
+        const leftAt = Date.parse(String(left.createdAt || ""));
+        const rightAt = Date.parse(String(right.createdAt || ""));
+        if (Number.isFinite(leftAt) && Number.isFinite(rightAt) && leftAt !== rightAt) return rightAt - leftAt;
+        return compareErpOrderAliases(right.number, left.number);
+      });
+      const totalCount = summaries.length;
+      const totalPages = Math.max(1, Math.ceil(totalCount / erpOrderSkuStatusPageSize));
+      const page = Math.min(lookup.page, totalPages);
+      const selected = summaries.slice((page - 1) * erpOrderSkuStatusPageSize, page * erpOrderSkuStatusPageSize);
+      const records = await readStableOrders(this.storage, metadata, [...new Set(selected.map(row => row.transactionNo))]);
+      const orders = selected.map(summary => {
+        const order = normalizeStoredErpOrder(records.get(summary.transactionNo), summary.transactionNo, summary.transactionNo);
+        if (!order) throw new Error("UNSAFE_STORED_ORDER");
+        const row = erpOrderSkuStatusRows(order, lookup.sku).find(value => value.number === summary.number);
+        if (!row) throw new Error("UNSAFE_STORED_ORDER");
+        return row;
+      });
+      return Response.json({ ok: true, sku: lookup.sku, status: lookup.status, page,
+        pageSize: erpOrderSkuStatusPageSize, totalPages, totalCount,
+        partialCount: summaries.filter(row => row.detailsIncomplete).length, orders, metadata,
+      });
+    } catch {
+      return Response.json({ ok: false, error: "UNSAFE_STORED_ORDER_INDEX" }, { status: 503 });
+    }
   }
   async erpOrderUserIsAuthorized(userId) {
     const normalizedUserId = String(userId || "").trim();
@@ -4281,8 +4411,9 @@ var LineActivation = class {
         aliasCount: metadata?.aliasCount || 0,
         retentionDays: metadata?.retentionDays || null,
         indexFormat: metadata?.indexFormat || 1,
-        aliasPageCount: metadata?.aliasChunkCounts?.reduce((a, b) => a + b, 0) || 0,
-        skuStatusPageCount: metadata?.skuStatusChunkCounts?.reduce((a, b) => a + b, 0) || 0
+        orderStorageFormat: metadata?.orderStorageFormat || 2,
+        aliasPageCount: metadata?.orderStableCounts?.aliases || metadata?.aliasChunkCounts?.reduce((a, b) => a + b, 0) || 0,
+        skuStatusPageCount: metadata?.orderStableCounts?.sku || metadata?.skuStatusChunkCounts?.reduce((a, b) => a + b, 0) || 0
       });
     }
     if (url.pathname === "/erp-orders/query" && request.method === "POST") {
@@ -6499,11 +6630,15 @@ async function handleWarehouseLocationPush(request, env, context) {
     return Response.json({ ok: false, error: "INVALID_JSON" }, { status: 400 });
   }
   const stub = lineScheduleStub(env, globalLineScheduleName);
-  const response = await stub.fetch("https://line-schedule/warehouse-locations/sync", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: rawBody
-  });
+  let response;
+  try {
+    response = await stub.fetch("https://line-schedule/warehouse-locations/sync", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: rawBody
+    });
+  } catch (error) {
+    if (isDoRowWriteLimit(error)) return doRowWriteLimitResponse();
+    throw error;
+  }
   if (response.ok) {
     const work = reconcileWarehouseImagesAfterSync(body?.items, env).catch((error) => {
       console.error("WAREHOUSE_IMAGE_RECONCILE", error?.message || error);
@@ -6532,12 +6667,15 @@ async function handleErpOrderPush(request, env, context) {
   if (!expected || supplied !== expected) return new Response("Unauthorized", { status: 401 });
   if (!env.LINE_ACTIVATION) return Response.json({ ok: false, error: "STORAGE_NOT_CONFIGURED" }, { status: 503 });
   if (context?.waitUntil) context.waitUntil(logNasBrokerHealth(env).catch(() => console.warn("NAS_BROKER_HEALTH_FAILED")));
-  return lineScheduleStub(env, globalLineScheduleName).fetch("https://line-schedule/erp-orders/sync", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: request.body,
-    duplex: "half"
-  });
+  try {
+    return await lineScheduleStub(env, globalLineScheduleName).fetch("https://line-schedule/erp-orders/sync", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: request.body, duplex: "half"
+    });
+  } catch (error) {
+    if (isDoRowWriteLimit(error)) return doRowWriteLimitResponse();
+    throw error;
+  }
 }
 __name(handleErpOrderPush, "handleErpOrderPush");
 async function handleErpOrderStatus(request, env) {
