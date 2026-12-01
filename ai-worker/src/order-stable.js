@@ -71,7 +71,11 @@ function builder(table, previous, limitBytes) {
       if (bucket.value[key] !== value) throw new OrderStreamError("ORDER_ALIAS_COLLISION", 409);
       return false;
     }
-    const bytes = encoder.encode(JSON.stringify(key) + ":" + JSON.stringify(value)).byteLength;
+    // Ordinary order aliases and transaction IDs are ASCII with no JSON escapes.
+    // The two pairs of quotes and the colon contribute exactly five bytes.
+    const bytes = typeof value === "string" && /^[A-Za-z0-9._/-]+$/.test(key) && /^[A-Za-z0-9._/-]+$/.test(value)
+      ? key.length + value.length + 5
+      : encoder.encode(JSON.stringify(key) + ":" + JSON.stringify(value)).byteLength;
     if (bytes + 2 > limitBytes) throw new OrderStreamError(
       table === "orders" ? "ORDER_TOO_LARGE" : "ORDER_INDEX_ENTRY_TOO_LARGE", 413,
       { limitBytes, receivedBytes: bytes + 2 },

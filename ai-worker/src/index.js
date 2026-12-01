@@ -3686,7 +3686,10 @@ var LineActivation = class {
       });
       metadata.retentionDays = 90;
       metadata.updatedAt = updatedAt;
-      const result = await publishSnapshot(this.storage, { activeKey: "erp-order-active", metadata, blocks, legacyKeys: orderSnapshotKeys });
+      const result = await publishSnapshot(this.storage, {
+        activeKey: "erp-order-active", metadata, blocks, legacyKeys: orderSnapshotKeys,
+        batchWrites: typeof this.storage.transactionSync === "function",
+      });
       logSnapshotSavings("orders", result);
       return Response.json({ ok: true, orderStorageFormat: 3,
         receivedOrderCount: body.orderCount, orderCount: orders.length,

@@ -32,6 +32,10 @@ function fixture(initial = []) {
 }
 
 test("canonical hashes ignore object key insertion order and preserve array order", async () => {
+  const aliases = Object.fromEntries(["20", "2", "1", "中文", '"', "\\", "x", "y", "z", "__proto__"].map(key => [key, "編號\n" + key]));
+  const canonical = new TextEncoder().encode(stableSerialize(aliases));
+  assert.equal(await snapshotValueHash(aliases),
+    Buffer.from(await crypto.subtle.digest("SHA-256", canonical)).toString("hex"));
   assert.equal(await snapshotValueHash({ b: 2, a: [1, { z: "甲", c: true }] }),
     await snapshotValueHash({ a: [1, { c: true, z: "甲" }], b: 2 }));
   assert.notEqual(await snapshotValueHash([1, 2]), await snapshotValueHash([2, 1]));
@@ -39,6 +43,25 @@ test("canonical hashes ignore object key insertion order and preserve array orde
   assert.throws(() => stableSerialize({ value: Infinity }), /NON_FINITE/);
   const cyclic = {}; cyclic.self = cyclic;
   assert.throws(() => stableSerialize(cyclic), /CIRCULAR/);
+});
+
+test("a failed multi-key staging write leaves the previous snapshot active", async () => {
+  const f = fixture();
+  const previous = await f.push([["original", { id: 1 }]], 0);
+  const originalPut = f.storage.put.bind(f.storage);
+  let batches = 0;
+  f.storage.put = async (key, value) => {
+    if (typeof key === "string") return originalPut(key, value);
+    assert.ok(Object.keys(key).length <= 8);
+    if (++batches === 2) throw new Error("batch interrupted");
+    for (const [name, entry] of Object.entries(key)) await originalPut(name, entry);
+  };
+  const blocks = Array.from({ length: 20 }, (_, id) => ({ slot: String(id), value: { id } }));
+  const activeKey = "test-active";
+  const beforeKeys = [...f.values.keys()].sort();
+  await assert.rejects(publishSnapshot(f.storage, { activeKey, metadata: { updatedAt: "2026-12-01T04:00:00Z" }, blocks, batchWrites: true }), /batch interrupted/);
+  assert.equal((await f.storage.get(activeKey)).version, previous.metadata.version);
+  assert.deepEqual([...f.values.keys()].sort(), beforeKeys);
 });
 
 test("unchanged blocks keep the version and refresh freshness with exactly one put", async () => {

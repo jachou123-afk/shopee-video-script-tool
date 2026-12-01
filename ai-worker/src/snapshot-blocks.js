@@ -46,7 +46,13 @@ export function stableSerialize(value) {
 }
 
 export async function snapshotValueHash(value) {
-  const bytes = await crypto.subtle.digest("SHA-256", encoder.encode(stableSerialize(value)));
+  // Flat string indexes can use native JSON serialization with the same sorted
+  // key order and escaping as the canonical recursive encoder.
+  const proto = value && typeof value === "object" ? Object.getPrototypeOf(value) : undefined;
+  const keys = proto === null || proto === Object.prototype ? Object.keys(value) : [];
+  const serialized = keys.length > 8 && keys.every(key => typeof value[key] === "string")
+    ? JSON.stringify(value, keys.sort()) : stableSerialize(value);
+  const bytes = await crypto.subtle.digest("SHA-256", encoder.encode(serialized));
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
@@ -164,7 +170,7 @@ function validateFreshness(metadata, previous) {
   if (Number.isFinite(stored) && incoming < stored) throw new Error("SNAPSHOT_STALE_UPDATE");
 }
 
-async function publish(storage, { activeKey, metadata, blocks, legacyKeys = () => [] }) {
+async function publish(storage, { activeKey, metadata, blocks, legacyKeys = () => [], batchWrites = false }) {
   if (typeof activeKey !== "string" || !activeKey || !Array.isArray(blocks)
       || !metadata || typeof metadata !== "object" || Array.isArray(metadata)
       || typeof legacyKeys !== "function") {
@@ -272,9 +278,22 @@ async function publish(storage, { activeKey, metadata, blocks, legacyKeys = () =
   // Complete preflight validation before the first storage mutation.
   const staged = [];
   try {
-    for (const { key, value } of [...writes, ...manifestWrites, ...garbageWrites]) {
-      staged.push(key);
-      await storage.put(key, value);
+    const pendingWrites = [...writes, ...manifestWrites, ...garbageWrites];
+    if (batchWrites) {
+      // Eight blocks stay below one MiB per call. Publish the active pointer last.
+      for (let offset = 0; offset < pendingWrites.length; offset += 8) {
+        const batch = Object.create(null);
+        for (const { key, value } of pendingWrites.slice(offset, offset + 8)) {
+          staged.push(key);
+          batch[key] = value;
+        }
+        await storage.put(batch);
+      }
+    } else {
+      for (const { key, value } of pendingWrites) {
+        staged.push(key);
+        await storage.put(key, value);
+      }
     }
     await storage.put(activeKey, next);
   } catch (error) {
