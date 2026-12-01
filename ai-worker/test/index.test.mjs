@@ -2451,6 +2451,10 @@ test("LineActivation keeps a short-lived private order-number selection without 
   response = await resolveSelection(2);
   assert.equal((await response.json()).found, false, "a successful number selection is one-time");
 
+  await saveSelection({ savedAt: 86_400_000 - 2_000 });
+  response = await resolveSelection(1, 86_400_001);
+  assert.equal((await response.json()).expired, true, "a selection must not revive after the daily write-quota reset");
+
   response = await saveSelection({
     kind: "sku-status",
     transactionNo: undefined,
@@ -2517,13 +2521,32 @@ test("a private bare SKU opens warehouse or authorized status-filtered order loo
   const originalFetch = globalThis.fetch;
   const values = new Map();
   const replies = [];
+  let writeError;
   const object = new LineActivation({
     storage: {
-      async put(key, value) { values.set(key, structuredClone(value)); },
+      async put(key, value) {
+        if (writeError) throw writeError;
+        values.set(key, structuredClone(value));
+      },
       async get(key) { return values.has(key) ? structuredClone(values.get(key)) : undefined; },
-      async delete(key) { values.delete(key); },
+      async delete(key) {
+        if (writeError) throw writeError;
+        values.delete(key);
+      },
     },
   }, { LINE_ORDER_ALLOWED_USER_IDS: "U-owner" });
+  const skus = ["A826", "A842"];
+  const locations = await object.fetch(new Request("https://line-schedule/warehouse-locations/sync", {
+    method: "POST",
+    body: JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      items: skus.map(sku => ({
+        sku, name: `測試商品 ${sku}`, available: 2,
+        variants: [{ location: "測試主倉", style: "", size: "", available: 2 }],
+      })),
+    }),
+  }));
+  assert.equal(locations.status, 200);
   await object.fetch(new Request("https://line-schedule/erp-orders/sync", {
     method: "POST",
     body: JSON.stringify({
@@ -2602,6 +2625,35 @@ test("a private bare SKU opens warehouse or authorized status-filtered order loo
     assert.match(selected.text, /📦 0350000-10761001/);
     assert.match(selected.text, /A817-01｜紅色｜×2/);
     assert.doesNotMatch(selected.text, /不應回覆的姓名|0912345678/);
+
+    const sendText = text => processLineEvent({
+      type: "message", replyToken: "test-reply", source, message: { type: "text", text },
+    }, env);
+    await sendText("A817");
+    await press("查訂單", "prepare-previous-order-list");
+    await press("可出貨", "save-previous-order-list");
+    writeError = new Error("Exceeded allowed rows written in Durable Objects free tier.");
+    for (const sku of skus) {
+      await sendText(sku);
+      assert.match(replies.at(-1).messages[0].text, new RegExp(sku + ".*你要查什麼", "su"));
+      await press("查儲位", "read-warehouse");
+      assert.ok(JSON.stringify(replies.at(-1).messages).includes("測試商品 " + sku));
+    }
+    await sendText("A817");
+    await press("查訂單", "read-orders");
+    await press("可出貨", "read-only-list");
+    const readOnlyList = replies.at(-1).messages[0].text;
+    assert.match(readOnlyList, /0350000-10761001/);
+    assert.match(readOnlyList, /完整出貨單號/);
+    assert.doesNotMatch(readOnlyList, /10 秒內/);
+    await sendText("1");
+    assert.match(replies.at(-1).messages[0].text, /數字選單暫停/);
+    await sendText("0350000-10761001");
+    assert.match(replies.at(-1).messages[0].text, /📦 0350000-10761001/);
+    writeError = new Error("storage unavailable");
+    await sendText("A826");
+    assert.match(replies.at(-1).messages[0].text, /無法安全開啟貨號查詢選單/);
+    writeError = undefined;
 
     const orderButtonData = createErpOrderSkuChoiceMessage("A817").quickReply.items[1].action.data;
     await processLineEvent({

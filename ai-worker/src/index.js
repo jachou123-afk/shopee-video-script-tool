@@ -4053,7 +4053,9 @@ var LineActivation = class {
     }
     const now = Number.isFinite(Number(body?.now)) ? Number(body.now) : Date.now();
     const metadata = await loadSnapshot(this.storage, await this.storage.get("erp-order-active"));
-    const expired = now < record.savedAt - 5 * 6e4 || now > record.expiresAt;
+    // A selection left behind during a write outage must not revive at the daily UTC reset.
+    const crossedQuotaReset = Math.floor(now / 86400000) !== Math.floor(record.savedAt / 86400000);
+    const expired = crossedQuotaReset || now < record.savedAt - 5 * 6e4 || now > record.expiresAt;
     const snapshotChanged = !metadata?.version || String(metadata.version) !== record.snapshotVersion;
     if (expired || snapshotChanged) {
       await this.storage.delete(key);
@@ -4422,14 +4424,17 @@ var LineActivation = class {
     if (url.pathname === "/erp-orders/query-sku-status" && request.method === "POST") {
       return this.queryErpOrdersBySkuStatus(request);
     }
-    if (url.pathname === "/erp-orders/recent-selection/save" && request.method === "POST") {
-      return this.saveErpOrderRecentSelection(request);
-    }
-    if (url.pathname === "/erp-orders/recent-selection/resolve" && request.method === "POST") {
-      return this.resolveErpOrderRecentSelection(request);
-    }
-    if (url.pathname === "/erp-orders/recent-selection/clear" && request.method === "POST") {
-      return this.clearErpOrderRecentSelection(request);
+    if (request.method === "POST" && url.pathname.startsWith("/erp-orders/recent-selection/")) {
+      try {
+        switch (url.pathname) {
+          case "/erp-orders/recent-selection/save": return await this.saveErpOrderRecentSelection(request);
+          case "/erp-orders/recent-selection/resolve": return await this.resolveErpOrderRecentSelection(request);
+          case "/erp-orders/recent-selection/clear": return await this.clearErpOrderRecentSelection(request);
+        }
+      } catch (error) {
+        if (isDoRowWriteLimit(error)) return doRowWriteLimitResponse();
+        throw error;
+      }
     }
     if (url.pathname === "/erp-orders/bind-user" && request.method === "POST") {
       return this.bindErpOrderUser(request);
@@ -4888,7 +4893,7 @@ function erpOrderSkuResultQuickReplies(sku, status, page, totalPages) {
   return items;
 }
 __name(erpOrderSkuResultQuickReplies, "erpOrderSkuResultQuickReplies");
-function createErpOrderSkuStatusMessage(result, request, now = Date.now()) {
+function createErpOrderSkuStatusMessage(result, request, now = Date.now(), numericSelectionAvailable = true) {
   const lookup = normalizeErpOrderSkuStatusRequest(request);
   const metadata = result?.metadata || null;
   const updatedAt = Date.parse(String(metadata?.updatedAt || ""));
@@ -4927,7 +4932,11 @@ ${updatedLine}`
     }
     if (order?.detailsIncomplete) lines.push("   \u26A0\uFE0F \u6B64\u7B46\u9010\u5F35\u660E\u7D30\u4E0D\u5B8C\u6574\uFF0C\u8ACB\u7528\u55AE\u865F\u518D\u67E5\u4E00\u6B21");
   });
-  if (orders.length) lines.push("", "\u23F1\uFE0F 10 \u79D2\u5167\u76F4\u63A5\u8F38\u5165\u4E0A\u65B9\u7DE8\u865F\uFF0C\u53EF\u67E5\u770B\u5B8C\u6574\u8A02\u55AE\u3002");
+  if (orders.length) {
+    lines.push("", numericSelectionAvailable
+      ? "\u23F1\uFE0F 10 \u79D2\u5167\u76F4\u63A5\u8F38\u5165\u4E0A\u65B9\u7DE8\u865F\uFF0C\u53EF\u67E5\u770B\u5B8C\u6574\u8A02\u55AE\u3002"
+      : "請輸入完整出貨單號或「訂單 交易號」查看明細。");
+  }
   const partialCount = Math.max(0, Number(result?.partialCount) || 0);
   if (partialCount) lines.push("", `\u26A0\uFE0F \u5171 ${partialCount} \u7B46\u9010\u5F35\u660E\u7D30\u5C1A\u672A\u5B8C\u6574\u540C\u6B65\u3002`);
   lines.push("", updatedLine);
@@ -5027,12 +5036,8 @@ async function replyErpOrderSkuPostback(event, params, env) {
       totalCount: Number(result?.totalCount) || 0,
       page: Number(result?.page) || state.page
     }));
-    const orders = Array.isArray(result?.orders) ? result.orders : [];
-    const message = createErpOrderSkuStatusMessage(result, state);
     const selectionSaved = await updateLineOrderSkuStatusSelection(event, result, state, env);
-    if (orders.length && /10 秒內直接輸入上方編號/u.test(message.text) && !selectionSaved) {
-      throw httpError("\u8A02\u55AE\u7DE8\u865F\u9078\u55AE\u66AB\u6642\u7121\u6CD5\u5B89\u5168\u555F\u7528\uFF0C\u8ACB\u91CD\u65B0\u9078\u64C7\u72C0\u614B", 503);
-    }
+    const message = createErpOrderSkuStatusMessage(result, state, Date.now(), selectionSaved);
     await replyLine(event.replyToken, [message], env);
   } catch (error) {
     console.error("LINE order SKU status lookup error", error?.message || error);
@@ -5040,20 +5045,28 @@ async function replyErpOrderSkuPostback(event, params, env) {
   }
 }
 __name(replyErpOrderSkuPostback, "replyErpOrderSkuPostback");
+// A quota refusal is optional only for menu state. All order reads still check authorization and freshness.
+async function orderSelectionRequest(env, operation, body, failureMessage) {
+  let response;
+  try {
+    response = await lineScheduleStub(env, globalLineScheduleName).fetch(
+      `https://line-schedule/erp-orders/recent-selection/${operation}`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+    );
+  } catch (error) {
+    if (isDoRowWriteLimit(error)) return { writeLimited: true };
+    throw error;
+  }
+  if (response.ok) return response.json();
+  if (response.status === 429 && (await response.json()).error === "CF_DO_ROW_WRITE_LIMIT") {
+    return { writeLimited: true };
+  }
+  throw httpError(failureMessage, 503);
+}
 async function clearLineOrderRecentSelection(event, env) {
   if (event?.source?.type !== "user" || !event.source.userId || !env.LINE_ACTIVATION) return false;
-  const response = await lineScheduleStub(env, globalLineScheduleName).fetch(
-    "https://line-schedule/erp-orders/recent-selection/clear",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId: event.source.userId })
-    }
-  );
-  if (!response.ok) {
-    throw httpError("ERP \u8A02\u55AE\u9078\u55AE\u66AB\u6642\u7121\u6CD5\u5B89\u5168\u6E05\u9664", 503);
-  }
-  return true;
+  const result = await orderSelectionRequest(env, "clear", { userId: event.source.userId }, "ERP \u8A02\u55AE\u9078\u55AE\u66AB\u6642\u7121\u6CD5\u5B89\u5168\u6E05\u9664");
+  return !result.writeLimited;
 }
 __name(clearLineOrderRecentSelection, "clearLineOrderRecentSelection");
 async function updateLineOrderRecentSelection(event, result, lookup, env, now = Date.now()) {
@@ -5063,16 +5076,8 @@ async function updateLineOrderRecentSelection(event, result, lookup, env, now = 
     await clearLineOrderRecentSelection(event, env);
     return false;
   }
-  const response = await lineScheduleStub(env, globalLineScheduleName).fetch(
-    "https://line-schedule/erp-orders/recent-selection/save",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId: event.source.userId, ...context })
-    }
-  );
-  if (!response.ok) throw httpError("ERP \u8A02\u55AE\u9078\u55AE\u66AB\u6642\u7121\u6CD5\u5B89\u5168\u66F4\u65B0", 503);
-  return Boolean((await response.json())?.saved);
+  const selection = await orderSelectionRequest(env, "save", { userId: event.source.userId, ...context }, "ERP \u8A02\u55AE\u9078\u55AE\u66AB\u6642\u7121\u6CD5\u5B89\u5168\u66F4\u65B0");
+  return Boolean(selection.saved);
 }
 __name(updateLineOrderRecentSelection, "updateLineOrderRecentSelection");
 async function updateLineOrderSkuStatusSelection(event, result, request, env, now = Date.now()) {
@@ -5082,30 +5087,14 @@ async function updateLineOrderSkuStatusSelection(event, result, request, env, no
     await clearLineOrderRecentSelection(event, env);
     return false;
   }
-  const response = await lineScheduleStub(env, globalLineScheduleName).fetch(
-    "https://line-schedule/erp-orders/recent-selection/save",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId: event.source.userId, ...context })
-    }
-  );
-  if (!response.ok) throw httpError("ERP \u8A02\u55AE\u7DE8\u865F\u9078\u55AE\u66AB\u6642\u7121\u6CD5\u5B89\u5168\u66F4\u65B0", 503);
-  return Boolean((await response.json())?.saved);
+  const selection = await orderSelectionRequest(env, "save", { userId: event.source.userId, ...context }, "ERP \u8A02\u55AE\u7DE8\u865F\u9078\u55AE\u66AB\u6642\u7121\u6CD5\u5B89\u5168\u66F4\u65B0");
+  return Boolean(selection.saved);
 }
 __name(updateLineOrderSkuStatusSelection, "updateLineOrderSkuStatusSelection");
 async function resolveLineOrderRecentSelection(event, index, env, now = Date.now()) {
   if (event?.source?.type !== "user" || !event.source.userId || !env.LINE_ACTIVATION) return null;
-  const response = await lineScheduleStub(env, globalLineScheduleName).fetch(
-    "https://line-schedule/erp-orders/recent-selection/resolve",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId: event.source.userId, index, now })
-    }
-  );
-  if (!response.ok) throw httpError("\u51FA\u8CA8\u55AE\u7DE8\u865F\u9078\u64C7\u66AB\u6642\u7121\u6CD5\u4F7F\u7528", 503);
-  return response.json();
+  const result = await orderSelectionRequest(env, "resolve", { userId: event.source.userId, index, now }, "\u51FA\u8CA8\u55AE\u7DE8\u865F\u9078\u64C7\u66AB\u6642\u7121\u6CD5\u4F7F\u7528");
+  return result;
 }
 __name(resolveLineOrderRecentSelection, "resolveLineOrderRecentSelection");
 async function lineBotInfo(env) {
@@ -6222,6 +6211,10 @@ async function processLineEvent(event, env) {
         recentOrderSelectionIndex,
         env
       );
+      if (selection?.writeLimited) {
+        await replyLine(event.replyToken, "數字選單暫停使用，請輸入完整出貨單號或「訂單 交易號」。", env);
+        return;
+      }
       if (selection?.expired || selection?.snapshotChanged) {
         const skuStatusSelection = selection.kind === "sku-status";
         const reason = selection.snapshotChanged ? "ERP \u8A02\u55AE\u8CC7\u6599\u5DF2\u66F4\u65B0" : skuStatusSelection ? "\u9078\u55AE\u5DF2\u8D85\u904E 10 \u79D2" : "\u9078\u55AE\u5DF2\u8D85\u904E 5 \u5206\u9418";
