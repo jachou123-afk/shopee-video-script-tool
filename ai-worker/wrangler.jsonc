@@ -2,6 +2,9 @@
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "shopee-video-script-ai",
   "main": "src/index.js",
+  "define": {
+    "__ERP_ORDER_STABLE_DEFAULT__": "true"
+  },
   "compatibility_date": "2026-07-14",
   "secrets": {
     "required": [

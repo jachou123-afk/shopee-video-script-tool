@@ -1,4 +1,4 @@
-import { readOrderSnapshot, OrderStreamError } from "./order-stream.js";
+import { readOrderSnapshot, OrderStreamError, lineOrderContentType } from "./order-stream.js";
 import { publishSnapshot, loadSnapshot, resolveSnapshotKey } from "./snapshot-blocks.js";
 import { buildStableOrderTables, readStableAlias, readStableOrder, readStableOrders, readStableSkuTransactions, visitStableOrders } from "./order-stable.js";
 var __defProp = Object.defineProperty;
@@ -6662,7 +6662,7 @@ async function handleErpOrderPush(request, env, context) {
   if (context?.waitUntil) context.waitUntil(logNasBrokerHealth(env).catch(() => console.warn("NAS_BROKER_HEALTH_FAILED")));
   try {
     return await lineScheduleStub(env, globalLineScheduleName).fetch("https://line-schedule/erp-orders/sync", {
-      method: "POST", headers: { "Content-Type": "application/json" },
+      method: "POST", headers: { "Content-Type": request.headers.get("Content-Type") === lineOrderContentType ? lineOrderContentType : "application/json" },
       body: request.body, duplex: "half"
     });
   } catch (error) {

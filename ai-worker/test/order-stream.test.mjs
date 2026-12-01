@@ -26,3 +26,20 @@ test("malformed bounded uploads drain to EOF rather than resetting the caller co
  await assert.rejects(readOrderSnapshot(new Request("https://local",{method:"POST",body,duplex:"half"}),()=>{}),error=>error.data.error==="INVALID_ORDER_DATA");
  assert.equal(cancelled,false);assert.equal(reads,3);
 });
+test("NAS line-framed snapshots preserve escaped values and reject incomplete or ambiguous framing", async () => {
+  const rows = [{ transactionNo: "1", name: '引號"、換行\n與🦒' }, { transactionNo: "2" }];
+  const head = '{"updatedAt":"2026-12-01T04:00:00Z","retentionDays":90,"orders":[';
+  const send = async (body, seen) => {
+    const source = request(Array.from(encoder.encode(body), byte => new Uint8Array([byte])));
+    source.headers.set("Content-Type", "application/json; profile=erp-order-lines-v1");
+    return readOrderSnapshot(source, order => seen.push(order));
+  };
+  const seen = [];
+  const body = [head, JSON.stringify(rows[0]), "," + JSON.stringify(rows[1]), "]}"].join("\n");
+  assert.equal((await send(body, seen)).orderCount, 2);
+  assert.deepEqual(seen, JSON.parse(body).orders);
+  assert.equal((await send(head + "\n]}", [])).orderCount, 0);
+  for (const invalid of [body.slice(0, -1), body.replace("\n,", "\n"), body + " extra", head + "\nnull\n]}"]) {
+    await assert.rejects(send(invalid, []), OrderStreamError);
+  }
+});
