@@ -7,17 +7,25 @@ export class OrderStreamError extends Error {
   }
 }
 export const lineOrderContentType = "application/json; profile=erp-order-lines-v1";
+export const orderSyncModeHeader = "X-Erp-Order-Sync-Mode";
 
 // The NAS writes valid JSON with one complete order per line. Native JSON.parse
 // handles each order independently, including escaped newlines in product names.
-function lineOrderParser(onOrder) {
+function lineOrderParser(onOrder, delta) {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let metadata, pending = "", count = 0;
   function line(text) {
     if (!metadata) {
-      const match = /^\{"updatedAt":"([^"\\]+)","retentionDays":90,"orders":\[$/.exec(text);
+      const header = delta
+        ? /^\{"updatedAt":"([^"\\]+)","retentionDays":90,"baseUpdatedAt":"([^"\\]+)","expectedOrderCount":(\d+),"deletedTransactionNos":(\[.*\]),"orders":\[$/
+        : /^\{"updatedAt":"([^"\\]+)","retentionDays":90,"orders":\[$/;
+      const match = header.exec(text);
       if (!match) throw new OrderStreamError("INVALID_ORDER_DATA");
       metadata = { updatedAt: JSON.parse('"' + match[1] + '"'), retentionDays: 90 };
+      if (delta) Object.assign(metadata, {
+        baseUpdatedAt: JSON.parse('"' + match[2] + '"'), expectedOrderCount: Number(match[3]),
+        deletedTransactionNos: JSON.parse(match[4]),
+      });
       return;
     }
     if (count > 0 && !text.startsWith(",")) throw new OrderStreamError("INVALID_JSON");
@@ -77,9 +85,15 @@ function genericOrderParser(onOrder) {
 
 export async function readOrderSnapshot(request, onOrder, maxBytes = 100 * 1024 * 1024) {
   if (!request.body) throw new OrderStreamError("INVALID_JSON");
-  const parser = request.headers.get("Content-Type") === lineOrderContentType
-    ? lineOrderParser(onOrder) : genericOrderParser(onOrder);
-  const reader = request.body.getReader();
+  const mode = request.headers.get(orderSyncModeHeader);
+  if (mode !== null && mode !== "full" && mode !== "delta") throw new OrderStreamError("INVALID_ORDER_SYNC_MODE");
+  const framed = request.headers.get("Content-Type") === lineOrderContentType;
+  if (mode === "delta" && !framed) throw new OrderStreamError("INVALID_ORDER_DATA");
+  const encoding = (request.headers.get("Content-Encoding") || "identity").toLowerCase();
+  if (encoding !== "gzip" && encoding !== "identity") throw new OrderStreamError("UNSUPPORTED_ORDER_ENCODING", 415);
+  const parser = framed ? lineOrderParser(onOrder, mode === "delta") : genericOrderParser(onOrder);
+  const body = encoding === "gzip" ? request.body.pipeThrough(new DecompressionStream("gzip")) : request.body;
+  const reader = body.getReader();
   let bytes = 0;
   try {
     while (true) {
@@ -89,7 +103,7 @@ export async function readOrderSnapshot(request, onOrder, maxBytes = 100 * 1024 
       if (bytes > maxBytes) throw new OrderStreamError("ORDER_PAYLOAD_TOO_LARGE", 413, { limitBytes: maxBytes, receivedBytes: bytes });
       for (let offset = 0; offset < value.byteLength; offset += 64 * 1024) parser.write(value.subarray(offset, offset + 64 * 1024));
     }
-    return { ...parser.finish(), receivedBytes: bytes };
+    return { ...parser.finish(), mode, receivedBytes: bytes };
   } catch (error) {
     // Finish bounded, authenticated uploads before responding to validation errors.
     // Cancelling an incomplete HTTP body can reset the caller's connection.

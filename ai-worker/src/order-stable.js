@@ -94,19 +94,23 @@ function builder(table, previous, limitBytes) {
   return { add, splits, buckets };
 }
 
+function* orderSkuIndexKeys(order, { skuStatuses, skuKeys, skuIndexKey }) {
+  if (!skuStatuses.includes(order.status)) return;
+  const skus = new Set([
+    ...(order.items || []), ...(order.printableOrders || []).flatMap(printable => printable.items || []),
+  ].flatMap(item => skuKeys(item.sku)));
+  for (const sku of skus) yield skuIndexKey(order.status, sku) + "\0" + order.transactionNo;
+}
+
 export function buildStableOrderTables(orders, previous, options) {
-  const { limitBytes = 96 * 1024, skuStatuses, skuKeys, skuIndexKey } = options;
+  const { limitBytes = 96 * 1024 } = options;
   const result = Object.fromEntries(tables.map(table => [table, builder(table, previous, limitBytes)]));
   let aliasCount = 0, skuStatusEntryCount = 0;
   for (const order of orders) {
     result.orders.add(order.transactionNo, order);
     for (const alias of order.aliases) if (result.aliases.add(alias, order.transactionNo)) aliasCount++;
-    if (!skuStatuses.includes(order.status)) continue;
-    const skus = new Set([
-      ...(order.items || []), ...(order.printableOrders || []).flatMap(printable => printable.items || []),
-    ].flatMap(item => skuKeys(item.sku)));
-    for (const sku of skus) {
-      result.sku.add(skuIndexKey(order.status, sku) + "\0" + order.transactionNo, order.transactionNo);
+    for (const key of orderSkuIndexKeys(order, options)) {
+      result.sku.add(key, order.transactionNo);
       skuStatusEntryCount++;
     }
   }
@@ -123,6 +127,104 @@ export function buildStableOrderTables(orders, previous, options) {
     orderCount: orders.length, aliasCount, skuStatusEntryCount,
     chunkCount: counts.orders, aliasBucketCount: 256, skuStatusBucketCount: 256,
   } };
+}
+
+async function patchTable(storage, previous, table, removed, upserts, limitBytes) {
+  const result = builder(table, previous, limitBytes);
+  const groups = new Map();
+  for (const key of new Set([...removed.keys(), ...upserts.keys()])) {
+    const prefix = leafPrefix(key, table, result.splits);
+    if (!groups.has(prefix)) groups.set(prefix, []);
+    groups.get(prefix).push(key);
+  }
+  const previousOrders = new Map();
+  const replacedSlots = new Set();
+  let entryDelta = 0;
+  const entries = [...groups];
+  for (let offset = 0; offset < entries.length; offset += 8) {
+    await Promise.all(entries.slice(offset, offset + 8).map(async ([prefix, keys]) => {
+      const stored = await readBucket(storage, previous, table, prefix);
+      const bucket = Object.assign(Object.create(null), stored);
+      if (stored) replacedSlots.add(slotPrefix + table + ":" + prefix);
+      for (const key of keys) {
+        const oldValue = bucket[key];
+        if (table === "orders" && own(bucket, key)) {
+          if (oldValue?.transactionNo !== key || !Array.isArray(oldValue.aliases)) throw new Error("UNSAFE_STABLE_ORDER_INDEX");
+          previousOrders.set(key, oldValue);
+        }
+        if (removed.has(key)) {
+          if (table !== "orders" && oldValue !== removed.get(key)) throw new Error("UNSAFE_STABLE_ORDER_INDEX");
+          delete bucket[key];
+        }
+        if (upserts.has(key)) {
+          const value = upserts.get(key);
+          if (table !== "orders" && own(bucket, key) && bucket[key] !== value) {
+            throw new OrderStreamError("ORDER_ALIAS_COLLISION", 409);
+          }
+          bucket[key] = value;
+        }
+      }
+      const records = Object.entries(bucket);
+      entryDelta += records.length - Object.keys(stored || {}).length;
+      for (const [key, value] of records) result.add(key, value);
+    }));
+  }
+  return {
+    blocks: [...result.buckets].map(([prefix, bucket]) => ({ slot: slotPrefix + table + ":" + prefix, value: bucket.value })),
+    replacedSlots, previousOrders, entryDelta, splits: [...result.splits].sort(),
+  };
+}
+
+export async function patchStableOrderTables(storage, previous, upserts, deletedIds, options) {
+  const { limitBytes = 96 * 1024 } = options;
+  const removed = new Map(deletedIds.map(id => [id, undefined]));
+  const orders = await patchTable(storage, previous, "orders", removed, upserts, limitBytes);
+  const oldAliases = new Map(), oldSku = new Map(), newAliases = new Map(), newSku = new Map();
+  for (const order of orders.previousOrders.values()) {
+    for (const alias of order.aliases) oldAliases.set(alias, order.transactionNo);
+    for (const key of orderSkuIndexKeys(order, options)) oldSku.set(key, order.transactionNo);
+  }
+  for (const order of upserts.values()) {
+    for (const alias of order.aliases) {
+      if (newAliases.has(alias) && newAliases.get(alias) !== order.transactionNo) {
+        throw new OrderStreamError("ORDER_ALIAS_COLLISION", 409);
+      }
+      newAliases.set(alias, order.transactionNo);
+    }
+    for (const key of orderSkuIndexKeys(order, options)) newSku.set(key, order.transactionNo);
+  }
+  // Unchanged aliases and SKU entries do not need to be read or rehashed.
+  for (const [removed, upserts] of [[oldAliases, newAliases], [oldSku, newSku]]) {
+    for (const [key, owner] of removed) {
+      if (upserts.get(key) === owner) {
+        removed.delete(key);
+        upserts.delete(key);
+      }
+    }
+  }
+  const aliases = await patchTable(storage, previous, "aliases", oldAliases, newAliases, limitBytes);
+  const sku = await patchTable(storage, previous, "sku", oldSku, newSku, limitBytes);
+  const result = { orders, aliases, sku };
+  const blocks = [], replacedSlots = new Set();
+  const orderStableSplits = {}, orderStableCounts = {};
+  for (const table of tables) {
+    const patch = result[table];
+    for (const slot of patch.replacedSlots) replacedSlots.add(slot);
+    for (const block of patch.blocks) blocks.push(block);
+    orderStableSplits[table] = patch.splits;
+    orderStableCounts[table] = previous.orderStableCounts[table] - patch.replacedSlots.size + patch.blocks.length;
+  }
+  return {
+    blocks,
+    reuseSlots: Object.keys(previous.blockRefs).filter(slot => !replacedSlots.has(slot)),
+    metadata: {
+      orderStorageFormat: 3, indexFormat: 3, orderStableSplits, orderStableCounts,
+      orderCount: previous.orderCount + orders.entryDelta,
+      aliasCount: previous.aliasCount + aliases.entryDelta,
+      skuStatusEntryCount: previous.skuStatusEntryCount + sku.entryDelta,
+      chunkCount: orderStableCounts.orders, aliasBucketCount: 256, skuStatusBucketCount: 256,
+    },
+  };
 }
 
 async function readBucket(storage, metadata, table, prefix) {

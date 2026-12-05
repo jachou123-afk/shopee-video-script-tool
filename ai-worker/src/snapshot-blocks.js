@@ -170,19 +170,30 @@ function validateFreshness(metadata, previous) {
   if (Number.isFinite(stored) && incoming < stored) throw new Error("SNAPSHOT_STALE_UPDATE");
 }
 
-async function publish(storage, { activeKey, metadata, blocks, legacyKeys = () => [], batchWrites = false }) {
+async function publish(storage, { activeKey, metadata, blocks, reuseSlots = [], expectedPrevious, legacyKeys = () => [], batchWrites = false }) {
   if (typeof activeKey !== "string" || !activeKey || !Array.isArray(blocks)
       || !metadata || typeof metadata !== "object" || Array.isArray(metadata)
       || typeof legacyKeys !== "function") {
     throw new TypeError("SNAPSHOT_INVALID_ARGUMENTS");
   }
   const previous = await loadSnapshot(storage, await storage.get(activeKey));
+  if (expectedPrevious && (previous?.version !== expectedPrevious.version || previous.updatedAt !== expectedPrevious.updatedAt)) {
+    throw new Error("SNAPSHOT_BASE_MISMATCH");
+  }
   validateFreshness(metadata, previous);
   const generation = crypto.randomUUID();
   const blockRefs = Object.create(null);
   const writes = [];
   const hashes = [];
   let reusedBlocks = 0;
+  // Incremental callers carry untouched immutable blocks forward by slot.
+  for (const slot of reuseSlots) {
+    const ref = previous?.blockRefs?.[slot];
+    if (!ref || Object.hasOwn(blockRefs, slot)) throw new TypeError("SNAPSHOT_INVALID_REUSED_SLOT");
+    blockRefs[slot] = ref;
+    hashes.push([slot, ref.hash]);
+    reusedBlocks += 1;
+  }
   for (const block of blocks) {
     const slot = block?.slot;
     if (typeof slot !== "string" || !slot || Object.hasOwn(blockRefs, slot)) {
@@ -221,7 +232,7 @@ async function publish(storage, { activeKey, metadata, blocks, legacyKeys = () =
     && stableSerialize(business) === stableSerialize(businessMetadata(previous))
     && (previous.snapshotHash === snapshotHash
       || (!previous.snapshotHash && (previousSlots
-        ? previousSlots.length === blocks.length
+        ? previousSlots.length === hashes.length
         : allLegacyKeysReused)));
   const fallback = shallowSnapshot(unchanged ? previous?.previousSnapshot : previous);
   const manifestWrites = [];

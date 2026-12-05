@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import test from "node:test";
+import { createGzip, gzipSync } from "node:zlib";
 
 const require = createRequire(process.env.WORKER_TEST_NODE_MODULES
   ? join(process.env.WORKER_TEST_NODE_MODULES, "package.json") : import.meta.url);
@@ -51,6 +53,29 @@ function payload(first, total, time) {
       controller.close();
     }
   } });
+}
+
+function* fullOrders(first, total) {
+  for (let index = first; index < total; index++) yield makeOrder(index);
+}
+
+function* framedPayload(metadata, orders) {
+  yield JSON.stringify(metadata).slice(0, -1) + ',"orders":[\n';
+  let first = true;
+  for (const order of orders) {
+    yield (first ? "" : ",") + JSON.stringify(order) + "\n";
+    first = false;
+  }
+  yield "]}";
+}
+
+function compressedHeaders(mode) {
+  return {
+    "X-Erp-Sync-Token": fixtureSyncToken,
+    "X-Erp-Order-Sync-Mode": mode,
+    "Content-Type": "application/json; profile=erp-order-lines-v1",
+    "Content-Encoding": "gzip",
+  };
 }
 
 async function readAllOrders(mf) {
@@ -157,19 +182,34 @@ test("full Worker migrates every retained order and serves signed LINE lookups i
   t.after(() => mf.dispose());
   const seedTime = Date.now() - 60_000;
   const uploadMs = [];
-  const push = async (first, tick) => {
+  const sourceTime = tick => new Date(seedTime + tick).toISOString();
+  const push = async (first, tick, compressed = false) => {
     const start = performance.now();
+    const headers = compressed ? compressedHeaders("full") : { "X-Erp-Sync-Token": fixtureSyncToken };
+    const body = compressed
+      ? Readable.toWeb(Readable.from(framedPayload({ updatedAt: sourceTime(tick), retentionDays: 90 }, fullOrders(first, fixtureOrders))).pipe(createGzip()))
+      : payload(first, fixtureOrders, sourceTime(tick));
     const response = await mf.dispatchFetch("http://local/erp/orders/push", {
-      method: "POST", headers: { "X-Erp-Sync-Token": fixtureSyncToken },
-      body: payload(first, fixtureOrders, new Date(seedTime + tick).toISOString()), duplex: "half",
+      method: "POST", headers, body, duplex: "half",
     });
     const data = await response.json();
     assert.equal(response.status, 200, JSON.stringify(data));
     assert.equal(data.orderCount, fixtureOrders - first);
     assert.equal(data.receivedOrderCount, fixtureOrders - first);
     assert.equal(data.incompleteOrderCount, 0);
+    if (compressed) assert.equal(data.syncMode, "full");
     uploadMs.push(Math.round(performance.now() - start));
     return data;
+  };
+  const pushDelta = async ({ base, tick, removed = [], corrupt = false }) => {
+    const metadata = { updatedAt: sourceTime(tick), retentionDays: 90, baseUpdatedAt: sourceTime(base),
+      expectedOrderCount: fixtureOrders - 1, deletedTransactionNos: removed };
+    const body = gzipSync([...framedPayload(metadata, [])].join(""));
+    if (corrupt) body[body.length - 8] ^= 0xff;
+    const response = await mf.dispatchFetch("http://local/erp/orders/push", {
+      method: "POST", headers: compressedHeaders("delta"), body,
+    });
+    return { status: response.status, data: await response.json() };
   };
   const flag = async (enabled) => {
     const response = await mf.dispatchFetch("http://local/integration/flag", {
@@ -213,7 +253,7 @@ test("full Worker migrates every retained order and serves signed LINE lookups i
   assert.match(oldLine, new RegExp(printable));
   assert.match(oldLine, /整合測試商品/);
   await flag(true);
-  const migrated = await push(0, 1_000);
+  const migrated = await push(0, 1_000, true);
   assert.equal(migrated.orderStorageFormat, 3);
   assertSameOrders(await readAllOrders(mf), baseline);
   const newLine = (await text(printable, "new-exact")).text;
@@ -226,11 +266,29 @@ test("full Worker migrates every retained order and serves signed LINE lookups i
   const found = await press(states, "新訂單", "sku-new");
   assert.match(found.text, new RegExp(`${sku}｜新訂單`, "u"));
   assert.match(found.text, /0350000-\d{8}/u);
-  const updated = await push(1, 2_000);
+  const deletion = { base: 1_000, tick: 2_000, removed: [makeOrder(0).transactionNo] };
+  const corrupt = await pushDelta({ ...deletion, corrupt: true });
+  assert.equal(corrupt.status, 400, JSON.stringify(corrupt.data));
+  const { status: deltaStatus, data: updated } = await pushDelta(deletion);
+  assert.equal(deltaStatus, 200, JSON.stringify(updated));
+  assert.equal(updated.syncMode, "delta");
+  assert.equal(updated.orderCount, fixtureOrders - 1);
+  assert.equal(updated.receivedOrderCount, 0);
   assert.ok(updated.syncStats.writtenBlocks < 60, JSON.stringify(updated.syncStats));
+  const replayed = await pushDelta(deletion);
+  assert.equal(replayed.status, 409);
+  assert.equal(replayed.data.error, "ORDER_BASE_MISMATCH");
+  const heartbeat = await pushDelta({ base: 2_000, tick: 4_000 });
+  assert.equal(heartbeat.status, 200, JSON.stringify(heartbeat.data));
+  assert.equal(heartbeat.data.syncStats.writtenBlocks, 0);
+  assert.equal(heartbeat.data.updatedAt, sourceTime(4_000));
   baseline.delete(makeOrder(0).transactionNo);
   assertSameOrders(await readAllOrders(mf), baseline);
   assert.match((await text(makeOrder(0).printableOrderNumbers[0], "expired-exact")).text, /查無訂單/u);
+  assert.match((await text(printable, "delta-surviving-exact")).text, new RegExp(printable));
+  const deltaMenu = await text(sku, "delta-sku-menu");
+  const deltaStates = await press(deltaMenu, "查訂單", "delta-sku-order");
+  assert.match((await press(deltaStates, "新訂單", "delta-sku-status")).text, new RegExp(`${sku}｜新訂單`, "u"));
   await flag(false);
   assert.match((await text(printable, "compatible-reader")).text, new RegExp(printable));
   const blocked = await mf.dispatchFetch("http://local/erp/orders/push", {

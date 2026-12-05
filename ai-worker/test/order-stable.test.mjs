@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import worker, { LineActivation, warehouseLocationBucket } from "../src/index.js";
 import { loadSnapshot, snapshotValueHash } from "../src/snapshot-blocks.js";
 import { buildStableOrderTables, orderStableHash, readStableSkuTransactions } from "../src/order-stable.js";
+import { lineOrderContentType, orderSyncModeHeader } from "../src/order-stream.js";
 
 const baseTime = Date.now() - 60 * 60 * 1000;
 const at = minute => new Date(baseTime + minute * 60000).toISOString();
@@ -59,6 +61,97 @@ async function query(f, alias, target) {
   assert.equal(result.status, 200, JSON.stringify(result.data));
   return result.data.order;
 }
+
+async function delta(f, { orders = [], removed = [], expected, base = at(0), updatedAt = at(10), target = f.object }) {
+  const metadata = { updatedAt, retentionDays: 90, baseUpdatedAt: base, expectedOrderCount: expected, deletedTransactionNos: removed };
+  const lines = [JSON.stringify(metadata).slice(0, -1) + ',"orders":[', ...orders.map((order, index) => (index ? "," : "") + JSON.stringify(order)), "]}"];
+  const response = await target.fetch(new Request("https://local/erp-orders/sync", {
+    method: "POST",
+    headers: { "Content-Type": lineOrderContentType, "Content-Encoding": "gzip", [orderSyncModeHeader]: "delta" },
+    body: gzipSync(lines.join("\n")),
+  }));
+  return { status: response.status, data: await response.json() };
+}
+
+test("gzip deltas update touched order and index buckets with the same contents as a fresh full sync", async () => {
+  const f = fixture(), full = fixture();
+  const existing = Array.from({ length: 600 }, (_, index) => order(index));
+  await expectSuccess(f, existing);
+  const updated = { ...existing[0], status: "可出貨", platformOrderNumbers: ["UPDATED-10760000"] };
+  const added = order(602);
+  const next = await delta(f, { orders: [updated, added], removed: [existing[1].transactionNo], expected: 600 });
+  assert.equal(next.status, 200, JSON.stringify(next.data));
+  assert.equal(next.data.syncMode, "delta");
+  assert.equal(next.data.orderCount, 600);
+  assert.equal(next.data.receivedOrderCount, 2);
+  assert.equal(next.data.incompleteOrderCount, 0);
+  assert.ok(next.data.syncStats.writtenBlocks < 30, JSON.stringify(next.data.syncStats));
+
+  await expectSuccess(full, [updated, ...existing.slice(2), added], 10);
+  const [merged, rebuilt] = await Promise.all([f.active(), full.active()]);
+  for (const field of ["orderCount", "aliasCount", "skuStatusEntryCount", "updatedAt"]) assert.equal(merged[field], rebuilt[field]);
+  for (const alias of ["SHOP-10760000", "UPDATED-10760000", existing[1].printableOrderNumbers[0], existing[52].printableOrderNumbers[0], added.printableOrderNumbers[0]]) {
+    assert.deepEqual(await query(f, alias), await query(full, alias), alias);
+  }
+  for (const status of ["新訂單", "可出貨"]) {
+    const results = await Promise.all([f, full].map(fixture => fixture.post("/erp-orders/query-sku-status", { sku: "A817", status })));
+    assert.deepEqual(results[0].data.orders, results[1].data.orders);
+    assert.equal(results[0].data.totalCount, results[1].data.totalCount);
+  }
+
+  const replayed = await delta(f, { orders: [updated, added], removed: [existing[1].transactionNo], expected: 600 });
+  assert.equal(replayed.status, 409);
+  assert.equal(replayed.data.error, "ORDER_BASE_MISMATCH");
+  f.calls.length = 0;
+  const heartbeat = await delta(f, { expected: 600, base: at(10), updatedAt: at(20) });
+  assert.equal(heartbeat.status, 200);
+  assert.equal(heartbeat.data.receivedOrderCount, 0);
+  assert.equal(heartbeat.data.updatedAt, at(20));
+  assert.equal(heartbeat.data.unchanged, true);
+  assert.deepEqual(f.calls, [["put", "erp-order-active"]]);
+});
+
+test("delta preflight and storage failures preserve the old generation and allow retry", async () => {
+  const f = fixture(), first = order(1), second = order(2);
+  await expectSuccess(f, [first]);
+  const before = await f.active();
+  const args = { orders: [second], expected: 2 };
+  for (const [changes, error, status] of [
+    [{ expected: 1 }, "ORDER_BASE_MISMATCH", 409],
+    [{ removed: [second.transactionNo] }, "INVALID_ORDER_DELTA", 400],
+    [{ orders: [{ ...second, itemsTruncated: true }] }, "INCOMPLETE_ORDER_DATA", 422],
+    [{ orders: [{ ...second, platformOrderNumbers: first.platformOrderNumbers }] }, "ORDER_ALIAS_COLLISION", 409],
+  ]) {
+    f.calls.length = 0;
+    const rejected = await delta(f, { ...args, ...changes });
+    assert.equal(rejected.status, status, JSON.stringify(rejected.data));
+    assert.equal(rejected.data.error, error);
+    assert.deepEqual(f.calls, []);
+  }
+  f.faults.put = key => key === "erp-order-active" && quota;
+  const failed = await delta(f, args);
+  assert.equal(failed.status, 429, JSON.stringify(failed.data));
+  assert.equal((await f.active()).version, before.version);
+  assert.equal(await query(f, second.transactionNo), null);
+  f.faults.put = null;
+  assert.equal((await delta(f, args)).status, 200);
+  assert.equal((await query(f, second.transactionNo)).transactionNo, second.transactionNo);
+});
+
+test("two publishers observing the same base cannot patch over each other", async () => {
+  const f = fixture(), first = order(1), second = order(2), third = order(3);
+  await expectSuccess(f, [first]);
+  const other = new LineActivation({ storage: f.storage }, f.env);
+  const results = await Promise.all([
+    delta(f, { orders: [second], expected: 2 }),
+    delta(f, { orders: [third], expected: 2, updatedAt: at(20), target: other }),
+  ]);
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
+  assert.equal(results.find(result => result.status === 409).data.error, "ORDER_BASE_MISMATCH");
+  assert.equal((await f.active()).orderCount, 2);
+  const orders = await Promise.all([query(f, second.transactionNo), query(f, third.transactionNo)]);
+  assert.equal(orders.filter(Boolean).length, 1);
+});
 
 test("v3 stores every field and alias, supports SKU/printable queries, and removes PII", async () => {
   const f = fixture(), source = order(1);

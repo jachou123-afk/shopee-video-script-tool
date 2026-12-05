@@ -1,6 +1,6 @@
-import { readOrderSnapshot, OrderStreamError, lineOrderContentType } from "./order-stream.js";
+import { readOrderSnapshot, OrderStreamError, lineOrderContentType, orderSyncModeHeader } from "./order-stream.js";
 import { publishSnapshot, loadSnapshot, resolveSnapshotKey } from "./snapshot-blocks.js";
-import { buildStableOrderTables, readStableAlias, readStableOrder, readStableOrders, readStableSkuTransactions, visitStableOrders } from "./order-stable.js";
+import { buildStableOrderTables, patchStableOrderTables, readStableAlias, readStableOrder, readStableOrders, readStableSkuTransactions, visitStableOrders } from "./order-stable.js";
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 
@@ -3407,6 +3407,7 @@ var LineActivation = class {
     const result = await response.clone().json();
     const record = { kind, status: response.status };
     if (typeof result.error === "string" && /^[A-Z_]+$/.test(result.error)) record.error = result.error;
+    if (result.syncMode === "full" || result.syncMode === "delta") record.syncMode = result.syncMode;
     for (const key of ["limit", "received", "limitBytes", "receivedBytes", "orderCount", "aliasCount", "skuStatusEntryCount", "itemCount", "receivedOrderCount", "incompleteOrderCount"])
       if (Number.isFinite(result[key])) record[key] = result[key];
     console.log("ERP_SYNC_DIAGNOSTICS", JSON.stringify(record));
@@ -3545,11 +3546,10 @@ var LineActivation = class {
       if (error instanceof OrderStreamError) return Response.json(error.data, { status: error.status });
       throw error;
     }
-    if (!body.orderCount) return Response.json({ ok: false, error: "EMPTY_ORDER_DATA" }, { status: 400 });
+    if (!body.orderCount && body.mode !== "delta") return Response.json({ ok: false, error: "EMPTY_ORDER_DATA" }, { status: 400 });
+    if (body.mode && !stableStorage) return Response.json({ ok: false, error: "STABLE_ORDER_WRITER_DISABLED" }, { status: 503 });
     if (stableStorage) {
-      const stableOrders = [...byTransaction.values()];
-      byTransaction.clear();
-      return this.publishStableErpOrders(body, stableOrders);
+      return this.publishStableErpOrders(body, byTransaction);
     }
     // A reader-only rollback must never rewrite the entire v3 snapshot back
     // into positional chunks, or refresh its timestamp without publishing.
@@ -3661,7 +3661,7 @@ var LineActivation = class {
     }
   }
 
-  async publishStableErpOrders(body, orders) {
+  async publishStableErpOrders(body, upserts) {
     // Use only the source observation time. Never relabel a replayed old
     // snapshot with the current Worker time during migration or rollback.
     const updatedAt = body.updatedAt;
@@ -3672,33 +3672,64 @@ var LineActivation = class {
     if (body.retentionDays !== undefined && body.retentionDays !== 90) {
       return Response.json({ ok: false, error: "INVALID_ORDER_RETENTION" }, { status: 400 });
     }
+    let incompleteOrderCount = 0;
+    for (const order of upserts.values()) {
+      if (order.itemsTruncated || order.printableOrdersTruncated || order.printableOrders?.some(printable => printable.itemsTruncated)) incompleteOrderCount++;
+    }
+    if (body.mode && incompleteOrderCount) {
+      return Response.json({ ok: false, error: "INCOMPLETE_ORDER_DATA", incompleteOrderCount }, { status: 422 });
+    }
+    const delta = body.mode === "delta";
+    if (delta) {
+      const baseAt = Date.parse(body.baseUpdatedAt);
+      const deleted = new Set(body.deletedTransactionNos);
+      if (!Number.isFinite(baseAt) || sourceAt <= baseAt || !Number.isSafeInteger(body.expectedOrderCount) || body.expectedOrderCount < 0
+          || deleted.size !== body.deletedTransactionNos.length
+          || [...deleted].some(id => typeof id !== "string" || !/^\d{7,12}$/.test(id) || upserts.has(id))) {
+        return Response.json({ ok: false, error: "INVALID_ORDER_DELTA" }, { status: 400 });
+      }
+    }
+    const baseMismatch = () => Response.json({ ok: false, error: "ORDER_BASE_MISMATCH" }, { status: 409 });
     try {
       const previous = await loadSnapshot(this.storage, await this.storage.get("erp-order-active"));
       if (previous?.orderStorageFormat && previous.orderStorageFormat !== 3) {
         return Response.json({ ok: false, error: "UNSUPPORTED_ORDER_STORAGE_FORMAT" }, { status: 503 });
       }
+      if (delta && (previous?.orderStorageFormat !== 3 || previous.updatedAt !== body.baseUpdatedAt)) return baseMismatch();
       if (sourceAt < Date.parse(previous?.updatedAt || "")) {
         return Response.json({ ok: false, error: "STALE_ORDER_SNAPSHOT" }, { status: 409 });
       }
-      const { blocks, metadata } = buildStableOrderTables(orders, previous, {
+      const options = {
         limitBytes: erpOrderChunkTargetBytes, skuStatuses: erpOrderSkuStatuses,
         skuKeys: erpOrderSkuKeys, skuIndexKey: erpOrderSkuStatusIndexKey,
-      });
+      };
+      let built;
+      if (delta) {
+        built = await patchStableOrderTables(this.storage, previous, upserts, body.deletedTransactionNos, options);
+      } else {
+        const orders = [...upserts.values()];
+        upserts.clear();
+        built = buildStableOrderTables(orders, previous, options);
+      }
+      const { blocks, metadata, reuseSlots } = built;
+      if (delta && metadata.orderCount !== body.expectedOrderCount) return baseMismatch();
       metadata.retentionDays = 90;
       metadata.updatedAt = updatedAt;
       const result = await publishSnapshot(this.storage, {
-        activeKey: "erp-order-active", metadata, blocks, legacyKeys: orderSnapshotKeys,
+        activeKey: "erp-order-active", metadata, blocks, reuseSlots, legacyKeys: orderSnapshotKeys,
+        expectedPrevious: delta ? { version: previous.version, updatedAt: previous.updatedAt } : undefined,
         batchWrites: typeof this.storage.transactionSync === "function",
       });
       logSnapshotSavings("orders", result);
       return Response.json({ ok: true, orderStorageFormat: 3,
-        receivedOrderCount: body.orderCount, orderCount: orders.length,
-        incompleteOrderCount: orders.filter(order => order.itemsTruncated || order.printableOrdersTruncated || order.printableOrders?.some(printable => printable.itemsTruncated)).length,
+        ...(body.mode ? { syncMode: body.mode } : {}),
+        receivedOrderCount: body.orderCount, orderCount: metadata.orderCount, incompleteOrderCount,
         aliasCount: metadata.aliasCount, skuStatusEntryCount: metadata.skuStatusEntryCount,
         updatedAt: result.metadata.updatedAt, unchanged: !result.changed, syncStats: snapshotSavings(result),
       });
     } catch (error) {
       if (error instanceof OrderStreamError) return Response.json(error.data, { status: error.status });
+      if (error?.message === "SNAPSHOT_BASE_MISMATCH") return baseMismatch();
       if (isDoRowWriteLimit(error)) return doRowWriteLimitResponse();
       console.warn("ORDER_SNAPSHOT_STORE_FAILED", error?.message);
       return Response.json({ ok: false, error: "ORDER_SNAPSHOT_STORE_FAILED" }, { status: 503 });
@@ -6663,9 +6694,14 @@ async function handleErpOrderPush(request, env, context) {
   if (!expected || supplied !== expected) return new Response("Unauthorized", { status: 401 });
   if (!env.LINE_ACTIVATION) return Response.json({ ok: false, error: "STORAGE_NOT_CONFIGURED" }, { status: 503 });
   if (context?.waitUntil) context.waitUntil(logNasBrokerHealth(env).catch(() => console.warn("NAS_BROKER_HEALTH_FAILED")));
+  const headers = new Headers({ "Content-Type": request.headers.get("Content-Type") === lineOrderContentType ? lineOrderContentType : "application/json" });
+  for (const name of ["Content-Encoding", orderSyncModeHeader]) {
+    const value = request.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
   try {
     return await lineScheduleStub(env, globalLineScheduleName).fetch("https://line-schedule/erp-orders/sync", {
-      method: "POST", headers: { "Content-Type": request.headers.get("Content-Type") === lineOrderContentType ? lineOrderContentType : "application/json" },
+      method: "POST", headers,
       body: request.body, duplex: "half"
     });
   } catch (error) {
